@@ -66,12 +66,15 @@ Default is **`deepseek-flash`** — DeepSeek **V4.1 Flash** (newest, fast). Reco
 /key <KEY>            set your DeepSeek API key
 /dsmodel <id>         switch model (deepseek-flash | deepseek-v4-pro)
 /think [on|off]       show the model's reasoning
+/effort [off|low|high|max]   thinking amount (off=fastest, max=deepest)
 /comp [on|off]        computer control (let the model run tools)
 /auto [on|off]        auto-run tools without asking
 /web  [on|off]        allow web search / page fetch / internet commands
 /lang [en|ko]         interface & reply language
 /calc <expression>    calculator  (e.g. /calc (3+4)*2**3)
 /graph [clear|save|load]   show the dual-graph (asset + exploration map)
+/resume               reload the last saved conversation + graph
+/save                 save the conversation now (auto-saved each turn)
 /sh <cmd>  or  !<cmd>  run a shell command directly
 /clear                new conversation
 /exit                 quit
