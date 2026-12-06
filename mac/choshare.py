@@ -53,6 +53,7 @@ HISTORY_FILE = os.path.join(HOME, ".choshare_history")
 SESSION_PATH = os.path.join(HOME, ".choshare.session.json")
 USAGE_PATH = os.path.join(HOME, ".choshare.usage.json")   # API 토큰·비용 누적
 MAX_STEPS = 80   # 한 턴에서 허용하는 최대 도구-호출 단계(이전 25는 긴 작업 중간에 끊겼음)
+PANEL_MIN_W = 96   # 이보다 좁은 터미널에선 큰 패널 대신 한 줄 요약만
 IS_TTY = sys.stdout.isatty()
 
 # DeepSeek USD / 1M 토큰 (추정치 — config "prices" 로 수정).
@@ -226,8 +227,10 @@ def dwidth(s):
         if unicodedata.combining(ch):
             continue
         o = ord(ch)
+        # 이모지 평면과 CJK 전각만 2칸. ✓ ⚠ ✖ ● ○ 같은 딩뱃/기호는 터미널이
+        # 보통 1칸으로 그리므로 2칸으로 세지 않는다(칼럼 어긋남·박스 깨짐 방지).
         if (unicodedata.east_asian_width(ch) in ("W", "F")
-                or 0x1F000 <= o <= 0x1FAFF or 0x2600 <= o <= 0x27BF or o in (0x2728, 0x2699)):
+                or 0x1F000 <= o <= 0x1FAFF or o in (0x2728, 0x2699, 0x231A, 0x231B, 0x23E9, 0x23F0)):
             w += 2
         else:
             w += 1
@@ -1184,7 +1187,9 @@ STR = {
   /web [on|off]         allow web search / fetch / internet commands
   /lang [en|ko]         interface & reply language
   /calc <expression>    calculator  (e.g. /calc (3+4)*2**3)
-  /graph [clear|save|load]   show the dual-graph (asset + exploration map)
+  /graph [on|off|clear|save|load]  dual-graph; on/off toggles its panel
+  /plan [on|off]        plan checklist panel (on/off toggles it)
+  /status               show the plan + graph + status panel now
   /engage <objective>   autonomous engagement: plan→act→analyze across rounds (ARTEX-style)
   /cost [reset|price …] API spend so far (USD) · set price per 1M tokens
   /resume               reload the last saved conversation + graph
@@ -1221,7 +1226,9 @@ STR = {
   /web [on|off]         웹검색·방문·인터넷 명령 허용
   /lang [en|ko]         인터페이스·답변 언어
   /calc <식>            계산기 (예: /calc (3+4)*2**3)
-  /graph [clear|save|load]   이중 그래프(자산+탐색 지도) 보기
+  /graph [on|off|clear|save|load]  이중 그래프 · on/off 로 그래프 패널 끄고 켜기
+  /plan [on|off]        계획 체크리스트 패널 · on/off 로 끄고 켜기
+  /status               계획+그래프+상태 패널 지금 보기
   /engage <목표>        자율 작전: 계획→실행→분석 을 여러 라운드 자동 수행(ARTEX식)
   /cost [reset|price …] 지금까지 API 사용액($) · 1M토큰 단가 설정
   /resume               마지막 저장 대화+그래프 불러오기
@@ -1267,6 +1274,8 @@ class ShareCLI:
         self.force_plain = False   # --plain: 바닥 고정 입력창 끄고 단순 모드 강제
         self.engage_on = False     # ARTEX식 자율 작전
         self._checkpoint = None
+        self.show_plan = True      # 사이드 패널 토글
+        self.show_graph = True
         self.reset()
 
     def t(self, k):
@@ -1275,6 +1284,78 @@ class ShareCLI:
     def _cost_str(self):
         u = load_usage()
         return f"${u.get('cost', 0.0):.4f}"
+
+    def _panel(self, force=False):
+        """계획(체크리스트)+그래프+현재상태 패널. 넓은 터미널에서만 2단 박스, 좁으면 한 줄 요약.
+        입력창을 깨거나 멈추지 않도록 폭 clamp + _vis 제어문자 제거 + 전체 try/except."""
+        try:
+            W = term_width()
+            g = self.graph
+            done = sum(1 for t in g.tasks.values() if t.get("status") == "done")
+            has_plan = bool(g.goal or g.tasks)
+            has_graph = bool(g.assets or g.explore)
+            if (W < PANEL_MIN_W and not force) or W < 60:
+                bits = []
+                if self.show_plan and has_plan:
+                    bits.append(f"계획 {done}/{len(g.tasks)}")
+                if self.show_graph and has_graph:
+                    bits.append(f"자산 {len(g.assets)}·경로 {len(g.explore)}")
+                bits.append(self._cost_str())
+                self.note(_vis(" · ".join(bits)) if bits else "(계획·그래프 없음)")
+                return
+            boxw = min(W - 2, 118)
+            inner = boxw - 4
+            lw = max(22, int(inner * 0.42))
+            rw = inner - lw - 3
+            if rw < 20:
+                self.note(_vis(f"계획 {done}/{len(g.tasks)} · 자산 {len(g.assets)}·경로 {len(g.explore)} · {self._cost_str()}"))
+                return
+            onoff = lambda b: "on" if b else "off"
+            L = [bd("계획 (Plan)")]
+            if not self.show_plan:
+                L.append(dm("  (꺼짐 — /plan on)"))
+            elif not has_plan:
+                L.append(dm("  없음"))
+            else:
+                if g.goal:
+                    L.append(ac("◎ ") + _vis(g.goal))
+                for tid in g._torder:
+                    n = g.tasks[tid]
+                    st = n.get("status", "")
+                    mark = _TASK_MARK.get(st, "·")
+                    col = {"done": "grn", "doing": "yel", "blocked": "red"}.get(st, "dim")
+                    L.append(c(f"{mark} ", col) + _vis(n.get("title", tid)))
+                nx = g.next_task()
+                if nx:
+                    L.append(ac("▶ 다음: ") + _vis(nx[1].get("title", nx[0])))
+            L.append("")
+            L.append(bd("상태 (Status)"))
+            L.append(dm(f"auto {onoff(self.auto)} · web {onoff(self.web)} · comp {onoff(self.comp)} · {self.lang}"))
+            L.append(dm("spent ") + ac(self._cost_str()) + (c("  · engage", "yel") if self.engage_on else ""))
+            R = [bd("그래프 (Graph)")]
+            if not self.show_graph:
+                R.append(dm("  (꺼짐 — /graph on)"))
+            elif not has_graph:
+                R.append(dm("  없음"))
+            else:
+                gtext = (g.render("asset") or "") + "\n" + (g.render("explore") or "")
+                for ln in _vis(gtext).splitlines():
+                    R.append(ln)
+            cap = min(max(len(L), len(R)), 24)
+            rows = []
+            for i in range(cap):
+                lc = L[i] if i < len(L) else ""
+                rc = R[i] if i < len(R) else ""
+                rows.append(_cell(lc, lw) + dm(" │ ") + _cell(rc, rw))
+            if len(R) > cap or len(L) > cap:
+                rows.append(_cell(dm("…"), lw) + dm(" │ ") + _cell(dm("…"), rw))
+            print()
+            draw_box("Cho Coder", rows, width=boxw)
+        except Exception:
+            try:
+                self.note("(panel skipped)")
+            except Exception:
+                pass
 
     def reset(self):
         self.history = [{"role": "system", "content": IDENTITY[self.lang]}]
@@ -1430,6 +1511,7 @@ class ShareCLI:
             rounds += 1
             print(ac(f"\n◆ 작전 라운드 {rounds}/{cap}" if self.lang == "ko" else f"\n◆ engagement round {rounds}/{cap}"))
             self._turn_once(msg)
+            self._panel()   # 라운드마다 계획·그래프·상태 요약(좁으면 한 줄)
             if self._checkpoint:
                 cp = self._checkpoint
                 self.abort = False
@@ -1718,6 +1800,16 @@ class ShareCLI:
             self._engage(arg)
         elif cmd == "cost":
             self._cost_cmd(arg)
+        elif cmd in ("status", "panel", "st"):
+            self._panel(force=True)
+        elif cmd == "plan":
+            a = arg.strip().lower()
+            if a in ("on", "off"):
+                self.show_plan = (a == "on")
+                self.note(("계획 표시 " + ("켬" if self.show_plan else "끔")) if self.lang == "ko"
+                          else ("plan panel " + ("on" if self.show_plan else "off")))
+            else:
+                self._panel(force=True)
         elif cmd in ("stop", "s"):
             self.note("No task is running. (type /stop while one runs to stop it)"
                       if self.lang == "en" else "지금은 실행 중인 작업이 없어. (작업 중에 /stop)")
@@ -1732,9 +1824,17 @@ class ShareCLI:
         parts = arg.split(None, 1)
         sub = parts[0].lower() if parts else ""
         rest = parts[1].strip() if len(parts) > 1 else ""
+        if sub in ("on", "off"):
+            self.show_graph = (sub == "on")
+            self.note(("그래프 표시 " + ("켬" if self.show_graph else "끔")) if self.lang == "ko"
+                      else ("graph panel " + ("on" if self.show_graph else "off")))
+            return
         if sub in ("clear", "reset"):
             self.graph.clear()
             self.note("dual-graph cleared." if self.lang == "en" else "이중 그래프를 비웠어.")
+            return
+        if not sub:
+            self._panel(force=True)
             return
         if sub == "save":
             path = os.path.expanduser(rest) if rest else self.GRAPH_PATH
