@@ -51,8 +51,12 @@ HOME = os.path.expanduser("~")
 CONFIG_PATH = os.path.join(HOME, ".choshare.json")
 HISTORY_FILE = os.path.join(HOME, ".choshare_history")
 SESSION_PATH = os.path.join(HOME, ".choshare.session.json")
+USAGE_PATH = os.path.join(HOME, ".choshare.usage.json")   # API 토큰·비용 누적
 MAX_STEPS = 80   # 한 턴에서 허용하는 최대 도구-호출 단계(이전 25는 긴 작업 중간에 끊겼음)
 IS_TTY = sys.stdout.isatty()
+
+# DeepSeek USD / 1M 토큰 (추정치 — config "prices" 로 수정).
+DEFAULT_PRICES = {"input": 0.27, "cache_hit": 0.07, "output": 1.10}
 
 DEFAULT_CONFIG = {
     "deepseek_key": "",                       # ← 받는 사람이 직접 입력
@@ -64,6 +68,8 @@ DEFAULT_CONFIG = {
     "deepseek_timeout": 180,
     "temperature": 0.3,
     "lang": "en",
+    "prices": dict(DEFAULT_PRICES),           # API 비용 환산 단가(USD/1M토큰)
+    "engage_max_rounds": 20,                  # /engage 자율 라운드 상한
 }
 
 
@@ -94,6 +100,61 @@ def update_config(**kw):
     except OSError:
         pass
     return cfg
+
+
+# ---------------------------------------------------------------------------
+# API 사용량·비용 누적 (DeepSeek usage → 달러 환산, USAGE_PATH 에 영속)
+# ---------------------------------------------------------------------------
+_LAST_CALL = {}
+
+
+def load_usage():
+    base = {"input": 0, "cache_hit": 0, "output": 0, "cost": 0.0, "calls": 0, "since": None}
+    try:
+        with open(USAGE_PATH) as f:
+            base.update(json.load(f))
+    except (json.JSONDecodeError, OSError):
+        pass
+    return base
+
+
+def save_usage(u):
+    try:
+        with open(USAGE_PATH, "w") as f:
+            json.dump(u, f, indent=2)
+        os.chmod(USAGE_PATH, 0o600)
+    except OSError:
+        pass
+
+
+def reset_usage():
+    save_usage({"input": 0, "cache_hit": 0, "output": 0, "cost": 0.0, "calls": 0, "since": None})
+
+
+def add_usage(cfg, usage):
+    if not usage:
+        return None
+    pt = int(usage.get("prompt_tokens", 0) or 0)
+    ct = int(usage.get("completion_tokens", 0) or 0)
+    hit = int(usage.get("prompt_cache_hit_tokens", 0)
+              or (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0) or 0)
+    miss = pt - hit if pt >= hit else pt
+    pr_ = cfg.get("prices") or DEFAULT_PRICES
+    cost = (miss * pr_.get("input", 0) + hit * pr_.get("cache_hit", pr_.get("input", 0))
+            + ct * pr_.get("output", 0)) / 1_000_000.0
+    u = load_usage()
+    u["input"] += miss
+    u["cache_hit"] += hit
+    u["output"] += ct
+    u["cost"] = round(u.get("cost", 0.0) + cost, 6)
+    u["calls"] = u.get("calls", 0) + 1
+    if not u.get("since"):
+        u["since"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+    save_usage(u)
+    info = {"cost": cost, "in": miss, "hit": hit, "out": ct, "total": u["cost"]}
+    _LAST_CALL.clear()
+    _LAST_CALL.update(info)
+    return info
 
 
 # ============================================================================
@@ -380,10 +441,13 @@ def tools_for(web_allowed):
 #   asset_map / explore_map 으로 갱신, graph_view 로 조회. 매 턴 시스템 메시지에 주입.
 # ============================================================================
 
-GRAPH_TOOLS = {"asset_map", "explore_map", "graph_view"}
+GRAPH_TOOLS = {"asset_map", "explore_map", "graph_view",
+               "plan", "analyze", "plan_view", "checkpoint"}
 
 _STATUS_MARK = {"planned": "○", "testing": "◐", "confirmed": "●",
                 "vulnerable": "⚠", "exploited": "✖", "ruled_out": "·", "done": "✓"}
+
+_TASK_MARK = {"todo": "○", "doing": "◐", "done": "✓", "blocked": "⚠"}
 
 
 def graph_tool_defs():
@@ -425,6 +489,47 @@ def graph_tool_defs():
             "parameters": {"type": "object", "properties": {
                 "which": {"type": "string", "description": "asset|explore|both (기본 both)"}},
                 "required": []}}},
+        {"type": "function", "function": {
+            "name": "plan",
+            "description": (
+                "작전(engagement)의 목표와 '공유 할일목록(todolist)'을 관리한다. 이것이 안정적·지속적 "
+                "자율 작전의 중심이다. goal 을 주면 작전 목표/성공기준을 설정·갱신한다. id+title 로 할일을 "
+                "추가하고, 같은 id 로 다시 불러 status(todo→doing→done, 막히면 blocked)·note 를 갱신한다. "
+                "depends_on 으로 선행 할일을 건다. 매 라운드 이 목록을 보고 다음 할일을 정하라. "
+                "(Planner: the shared multi-round todolist that keeps the attack chain stable.)"),
+            "parameters": {"type": "object", "properties": {
+                "goal": {"type": "string", "description": "작전 목표/성공기준 설정·갱신(선택)"},
+                "id": {"type": "string", "description": "할일 식별자. 예: t1, t2"},
+                "title": {"type": "string", "description": "할일 내용(한 줄)"},
+                "status": {"type": "string", "description": "todo|doing|done|blocked"},
+                "depends_on": {"type": "string", "description": "선행 할일 id (선택)"},
+                "note": {"type": "string", "description": "결과/메모(선택)"}},
+                "required": []}}},
+        {"type": "function", "function": {
+            "name": "analyze",
+            "description": (
+                "지금까지의 자산·탐색·결과를 종합해 '분석/판단'을 기록한다. 무엇을 알아냈고, 무엇이 "
+                "악용 가능하며, 다음 수는 무엇인지, 확신도는 어떤지 적는다. 큰 결정 전에 호출해 추론을 "
+                "명시하고 자율 작전이 길을 잃지 않게 한다. (Analysis: synthesize findings → next move.)"),
+            "parameters": {"type": "object", "properties": {
+                "assessment": {"type": "string", "description": "현재 상황 종합 판단"},
+                "next_step": {"type": "string", "description": "권장 다음 행동(선택)"},
+                "confidence": {"type": "string", "description": "low|med|high (선택)"}},
+                "required": ["assessment"]}}},
+        {"type": "function", "function": {
+            "name": "plan_view",
+            "description": "현재 작전 상태(목표·할일목록·최근 분석·다음 할일)를 반환한다. 다음 수를 정하기 전에 확인용.",
+            "parameters": {"type": "object", "properties": {}, "required": []}}},
+        {"type": "function", "function": {
+            "name": "checkpoint",
+            "description": (
+                "자율 작전(engagement) 중에 '사람 확인'이 필요할 때 호출해 루프를 멈추고 오퍼레이터에게 "
+                "결정을 넘긴다. 파괴적·되돌릴 수 없는 행동(데이터 삭제·서비스 중단·외부로 전송·되돌리기 어려운 "
+                "변경) 직전, 또는 범위를 벗어날 수 있을 때 반드시 먼저 호출하라. 평범한 점검/스캔엔 쓰지 마라."),
+            "parameters": {"type": "object", "properties": {
+                "question": {"type": "string", "description": "오퍼레이터에게 물을 결정 사항"},
+                "action": {"type": "string", "description": "승인되면 실행할 구체적 행동(선택)"}},
+                "required": ["question"]}}},
     ]
 
 
@@ -437,9 +542,15 @@ class DualGraph:
         self.edges = []      # [(src, rel, dst)]
         self.explore = {}    # id -> {"target","finding","status","next","parent"}
         self._eorder = []
+        # ARTEX식 작전(engagement) 상태
+        self.goal = ""
+        self.tasks = {}      # id -> {"title","status","depends","note"}
+        self._torder = []
+        self.analyses = []
 
     def is_empty(self):
-        return not self.assets and not self.explore
+        return not self.assets and not self.explore and not self.tasks \
+            and not self.goal and not self.analyses
 
     def clear(self):
         self.__init__()
@@ -490,6 +601,65 @@ class DualGraph:
         return (f"explore_map ✓ {mark} {eid} [{node['status']}] "
                 f"{node.get('target', '')}  — 경로 {len(self.explore)}개")
 
+    def plan(self, args):
+        a = args or {}
+        out = []
+        if a.get("goal"):
+            self.goal = str(a["goal"]).strip()
+            out.append(f"목표 설정: {self.goal}")
+        tid = str(a.get("id") or "").strip()
+        if tid:
+            node = self.tasks.get(tid, {"title": "", "status": "todo", "depends": "", "note": ""})
+            if a.get("title"):
+                node["title"] = str(a["title"])
+            if a.get("status"):
+                node["status"] = str(a["status"]).strip().lower()
+            if a.get("depends_on"):
+                node["depends"] = str(a["depends_on"]).strip()
+            if a.get("note"):
+                node["note"] = str(a["note"])
+            if tid not in self.tasks:
+                self._torder.append(tid)
+            self.tasks[tid] = node
+            mark = _TASK_MARK.get(node["status"], "?")
+            out.append(f"{mark} {tid} [{node['status']}] {node.get('title', '')}")
+        if not out:
+            return "(plan: goal 또는 id+title 이 필요합니다)"
+        done = sum(1 for t in self.tasks.values() if t.get("status") == "done")
+        out.append(f"— 할일 {done}/{len(self.tasks)} 완료")
+        nx = self.next_task()
+        if nx:
+            out.append(f"다음: {nx[0]} {self.tasks[nx[0]].get('title', '')}")
+        return "plan ✓ " + " · ".join(out)
+
+    def next_task(self):
+        for tid in self._torder:
+            n = self.tasks.get(tid, {})
+            if n.get("status") not in ("todo", "doing"):
+                continue
+            dep = (n.get("depends") or "").strip()
+            if dep and self.tasks.get(dep, {}).get("status") != "done":
+                continue
+            return (tid, n)
+        return None
+
+    def has_open_tasks(self):
+        return self.next_task() is not None
+
+    def analyze(self, args):
+        a = args or {}
+        assessment = str(a.get("assessment") or "").strip()
+        if not assessment:
+            return "(analyze: assessment 가 필요합니다)"
+        entry = {"ts": datetime.now().strftime("%H:%M:%S"), "assessment": assessment,
+                 "next": str(a.get("next_step") or "").strip(),
+                 "conf": str(a.get("confidence") or "").strip().lower()}
+        self.analyses.append(entry)
+        self.analyses = self.analyses[-12:]
+        tag = f" (확신 {entry['conf']})" if entry["conf"] else ""
+        nx = f" → 다음: {entry['next']}" if entry["next"] else ""
+        return f"analyze ✓{tag} {assessment[:80]}{nx}"
+
     def handle(self, name, args):
         if name == "asset_map":
             return self.asset_map(args)
@@ -497,11 +667,49 @@ class DualGraph:
             return self.explore_map(args)
         if name == "graph_view":
             return self.render((args or {}).get("which", "both")) or "(그래프가 비어 있음)"
+        if name == "plan":
+            return self.plan(args)
+        if name == "analyze":
+            return self.analyze(args)
+        if name == "plan_view":
+            return self.render("engage") or "(작전 상태가 비어 있음)"
+        if name == "checkpoint":
+            return "checkpoint noted"
         return f"(알 수 없는 그래프 도구: {name})"
+
+    def _render_engage(self):
+        out = ["작전 (Engagement):"]
+        out.append(f"  목표: {self.goal}" if self.goal else "  목표: (미설정)")
+        if self.tasks:
+            out.append("  할일(todolist):")
+            for tid in self._torder:
+                n = self.tasks[tid]
+                mark = _TASK_MARK.get(n.get("status", ""), "?")
+                dep = f" (dep {n['depends']})" if n.get("depends") else ""
+                line = f"    {mark} {tid} [{n.get('status', '')}] {n.get('title', '')}{dep}"
+                if n.get("note"):
+                    line += f" — {n['note']}"
+                out.append(line)
+            nx = self.next_task()
+            out.append(f"  ▶ 다음 할일: {nx[0]} {nx[1].get('title', '')}" if nx
+                       else "  ▶ 열린 할일 없음(모두 done/blocked)")
+        if self.analyses:
+            out.append("  최근 분석:")
+            for e in self.analyses[-3:]:
+                cf = f" [{e['conf']}]" if e.get("conf") else ""
+                out.append(f"    · {e['assessment']}{cf}")
+                if e.get("next"):
+                    out.append(f"        → {e['next']}")
+        return "\n".join(out)
 
     def render(self, which="both"):
         which = (which or "both").lower()
         out = []
+        if which == "engage":
+            return self._render_engage()
+        if (self.goal or self.tasks or self.analyses) and which == "both":
+            out.append(self._render_engage())
+            out.append("")
         if which in ("asset", "both"):
             out.append("자산 그래프 (Asset Graph):")
             if not self.assets:
@@ -536,7 +744,9 @@ class DualGraph:
     def to_dict(self):
         return {"assets": self.assets, "aorder": self._aorder,
                 "edges": [list(e) for e in self.edges],
-                "explore": self.explore, "eorder": self._eorder}
+                "explore": self.explore, "eorder": self._eorder,
+                "goal": self.goal, "tasks": self.tasks,
+                "torder": self._torder, "analyses": self.analyses}
 
     def load_dict(self, d):
         d = d or {}
@@ -545,6 +755,10 @@ class DualGraph:
         self.edges = [tuple(e) for e in d.get("edges", [])]
         self.explore = d.get("explore", {}) or {}
         self._eorder = d.get("eorder") or list(self.explore.keys())
+        self.goal = d.get("goal", "") or ""
+        self.tasks = d.get("tasks", {}) or {}
+        self._torder = d.get("torder") or list(self.tasks.keys())
+        self.analyses = d.get("analyses", []) or []
 
 
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -823,6 +1037,7 @@ def deepseek_chat(messages, use_tools, web_allowed):
                 resp = json.loads(r.read())
             ch = resp.get("choices") or []
             if ch:
+                add_usage(cfg, resp.get("usage") or {})   # 토큰·비용 누적
                 return normalize_assistant(ch[0].get("message", {}) or {}), None
             last = "empty choices"
         except urllib.error.HTTPError as e:
@@ -905,6 +1120,14 @@ IDENTITY = {
         "next action. Update both whenever you learn something new, and call graph_view to re-read your map "
         "before deciding the next move. The current dual-graph is given back to you in the system message every "
         "turn — reason over it, don't restart from scratch.\n"
+        "AUTONOMOUS ENGAGEMENT (ARTEX-style): for a goal-driven operation, run like a small multi-agent team "
+        "yourself. (1) PLANNER — call plan to set the objective and keep a shared todolist (tasks with "
+        "status todo/doing/done/blocked, depends_on). (2) WORKER — actually execute each task with your tools. "
+        "(3) ANALYST — call analyze before big decisions to synthesize findings → next move. Keep the plan and "
+        "dual-graph updated so the operation is STABLE and PERSISTENT across many rounds. Before any destructive "
+        "or irreversible action, call checkpoint to hand the decision to the operator (human-in-the-loop). When "
+        "the operator starts an engagement you keep working task after task on your own until the objective is "
+        "met or everything is done/blocked. Stay within own/authorized scope.\n"
         "Reply in the same language the user just used. Code in fenced blocks. Be concise."
     ),
     "ko": (
@@ -932,6 +1155,12 @@ IDENTITY = {
         "매핑한다. (2) 탐색 그래프 — explore_map 도구로 취약점이 있을 만한 경로를 탐색하고 각 발견·상태·다음 행동을 기록·설계한다. "
         "새 정보를 얻을 때마다 두 그래프를 갱신하고, 다음 수를 정하기 전에 graph_view 로 지도를 다시 확인하라. 현재 이중 그래프는 "
         "매 턴 시스템 메시지로 다시 주어진다 — 처음부터 다시 하지 말고 그 지도를 바탕으로 추론하라.\n"
+        "자율 작전(ARTEX식): 목표 중심 작전에서는 너 혼자서 작은 멀티 에이전트 팀처럼 움직여라. (1) 플래너 — "
+        "plan 으로 목표를 정하고 공유 할일목록(todo/doing/done/blocked·depends_on)을 유지한다. (2) 워커 — 각 "
+        "할일을 도구로 실제 실행한다. (3) 분석가 — 큰 결정 전에 analyze 로 발견을 종합해 다음 수를 정한다. plan 과 "
+        "이중 그래프를 계속 갱신해 작전이 여러 라운드에 걸쳐 안정적·지속적이게 하라. 파괴적·되돌릴 수 없는 행동 "
+        "전에는 checkpoint 를 불러 오퍼레이터에게 결정을 넘겨라(사람 확인). 오퍼레이터가 작전을 시작하면 목표가 "
+        "달성되거나 모두 done/blocked 될 때까지 스스로 할일을 하나씩 계속 처리하라. 본인/인가 자산 범위를 지켜라.\n"
         "사용자가 방금 쓴 언어로, 코드는 코드블록으로, 간결하게 답하라."
     ),
 }
@@ -956,6 +1185,8 @@ STR = {
   /lang [en|ko]         interface & reply language
   /calc <expression>    calculator  (e.g. /calc (3+4)*2**3)
   /graph [clear|save|load]   show the dual-graph (asset + exploration map)
+  /engage <objective>   autonomous engagement: plan→act→analyze across rounds (ARTEX-style)
+  /cost [reset|price …] API spend so far (USD) · set price per 1M tokens
   /resume               reload the last saved conversation + graph
   /save                 save the conversation now (auto-saved each turn)
   /sh <cmd>  or  !<cmd> run a shell command directly
@@ -991,6 +1222,8 @@ STR = {
   /lang [en|ko]         인터페이스·답변 언어
   /calc <식>            계산기 (예: /calc (3+4)*2**3)
   /graph [clear|save|load]   이중 그래프(자산+탐색 지도) 보기
+  /engage <목표>        자율 작전: 계획→실행→분석 을 여러 라운드 자동 수행(ARTEX식)
+  /cost [reset|price …] 지금까지 API 사용액($) · 1M토큰 단가 설정
   /resume               마지막 저장 대화+그래프 불러오기
   /save                 지금 대화 저장(매 턴 자동 저장됨)
   /sh <명령>  또는  !<명령>  셸 명령 직접 실행
@@ -1032,10 +1265,16 @@ class ShareCLI:
         self.busy = False
         self._work_t0 = 0.0
         self.force_plain = False   # --plain: 바닥 고정 입력창 끄고 단순 모드 강제
+        self.engage_on = False     # ARTEX식 자율 작전
+        self._checkpoint = None
         self.reset()
 
     def t(self, k):
         return STR[self.lang][k]
+
+    def _cost_str(self):
+        u = load_usage()
+        return f"${u.get('cost', 0.0):.4f}"
 
     def reset(self):
         self.history = [{"role": "system", "content": IDENTITY[self.lang]}]
@@ -1144,8 +1383,136 @@ class ShareCLI:
                    f"⏸ 한 턴 {MAX_STEPS}단계 한도에 도달 — 작업이 안 끝났을 수 있어. "
                    f"'계속' 이라고 입력하면 이어서 진행해(대화는 유지됨).")
             print(ac(msg))
-        if self.abort:
+        if self.abort and not self._checkpoint:
             print(ac("⏹ stopped." if self.lang == "en" else "⏹ 멈췄어."))
+
+    # ---------- ARTEX식 자율 작전(engagement) ----------
+    def _turn_once(self, text):
+        self._refresh_system()
+        self.history.append({"role": "user", "content": text})
+        if self.comp:
+            self._agent_loop()
+        else:
+            msg, err = self._call(False)
+            if err:
+                return self._show_err(err)
+            self._maybe_reasoning(msg)
+            self.say(msg.get("content", ""))
+            self.history.append({"role": "assistant", "content": msg.get("content", "")})
+
+    def _engage_core(self, goal):
+        goal = (goal or "").strip() or self.graph.goal
+        if not goal:
+            self.note("usage: /engage <목표>" if self.lang == "ko" else "usage: /engage <objective>")
+            return
+        self.graph.plan({"goal": goal})
+        self.engage_on = True
+        self._checkpoint = None
+        self.abort = False
+        cap = int(load_config().get("engage_max_rounds", 20))
+        if self.lang == "ko":
+            msg = (f"[작전 시작] 목표: {goal}\n지금부터 자율 작전이다. 먼저 plan 으로 목표를 할일목록으로 쪼개고, "
+                   "할일을 하나씩 처리하라: 각 할일마다 도구로 실제 실행하고, 자산(asset_map)·발견(explore_map)을 "
+                   "기록하며, 큰 결정 전엔 analyze 로 판단을 적고, plan 으로 done/blocked 를 갱신하라. 파괴적·되돌릴 수 "
+                   "없는 행동(삭제·서비스중단·외부전송) 전엔 반드시 checkpoint 를 먼저 불러라. 본인/인가 자산 범위를 "
+                   "벗어나지 마라. 목표 달성 또는 모든 할일이 done/blocked 가 될 때까지 이어가라.")
+            cont = "[계속] 작전을 이어가라: 할일목록의 다음 할일을 처리하라. 필요하면 plan/analyze/checkpoint 사용."
+        else:
+            msg = (f"[ENGAGEMENT START] Objective: {goal}\nYou are now running an autonomous engagement. First "
+                   "call plan to break this into a todolist, then work the tasks one by one: for each, act with your "
+                   "tools, record assets (asset_map) and findings (explore_map), call analyze before big decisions, "
+                   "and update done/blocked with plan. Call checkpoint BEFORE any destructive/irreversible action "
+                   "(deletion, taking a service down, exfiltration). Stay within your own/authorized scope. Keep "
+                   "going until the objective is met or every task is done/blocked.")
+            cont = "[CONTINUE] Continue the engagement: work the next task in the plan. Use plan/analyze/checkpoint as needed."
+        rounds = 0
+        while self.engage_on and rounds < cap:
+            rounds += 1
+            print(ac(f"\n◆ 작전 라운드 {rounds}/{cap}" if self.lang == "ko" else f"\n◆ engagement round {rounds}/{cap}"))
+            self._turn_once(msg)
+            if self._checkpoint:
+                cp = self._checkpoint
+                self.abort = False
+                print(ac("⏸ 사람 확인 대기 — 답하고 /engage 로 재개." if self.lang == "ko"
+                         else "⏸ paused for your decision — answer, then /engage to resume."))
+                print(dm("   " + _vis(cp.get("question", ""))))
+                break
+            if self.abort:
+                print(ac("⏹ 작전 중단." if self.lang == "ko" else "⏹ engagement stopped."))
+                break
+            if not self.graph.next_task():
+                print(ac("✓ 작전: 열린 할일 없음 — 종료." if self.lang == "ko" else "✓ engagement: no open tasks left."))
+                break
+            msg = cont
+        else:
+            if rounds >= cap:
+                print(ac(f"⏸ {cap} 라운드 한도 — /engage 로 계속하거나 engage_max_rounds 를 올려."
+                         if self.lang == "ko" else
+                         f"⏸ reached {cap} rounds — /engage to continue, or raise engage_max_rounds."))
+        self.engage_on = False
+        self.note(("작전 누적 비용 " if self.lang == "ko" else "engagement cost so far ") + self._cost_str())
+
+    def _engage(self, goal):
+        if getattr(self, "_pt", False):
+            self.busy = True
+            self.abort = False
+            self._work_t0 = _time.time()
+
+            def run():
+                try:
+                    self._engage_core(goal)
+                finally:
+                    self.busy = False
+                    self._save_session()
+            threading.Thread(target=run, daemon=True).start()
+        else:
+            watch = self.auto and sys.stdin.isatty()
+            if watch:
+                print(dm("  ⌛ " + ("engagement running — /stop to interrupt." if self.lang == "en"
+                         else "작전 진행 중 — /stop 으로 멈춤.")))
+                self._start_watch()
+            try:
+                self._engage_core(goal)
+            finally:
+                if watch:
+                    self._stop_watch()
+                self._save_session()
+
+    def _cost_cmd(self, arg):
+        parts = (arg or "").split()
+        sub = parts[0].lower() if parts else ""
+        if sub == "reset":
+            reset_usage()
+            self.note("API 사용액 기록을 0 으로 초기화했어." if self.lang == "ko" else "usage reset to zero.")
+            return
+        if sub == "price":
+            cfg = load_config()
+            pr_ = dict(cfg.get("prices") or DEFAULT_PRICES)
+            keymap = {"in": "input", "input": "input", "out": "output", "output": "output",
+                      "cache": "cache_hit", "cache_hit": "cache_hit", "hit": "cache_hit"}
+            changed = False
+            for p in parts[1:]:
+                if "=" in p:
+                    k, v = p.split("=", 1)
+                    kk = keymap.get(k.strip().lower())
+                    try:
+                        if kk:
+                            pr_[kk] = float(v); changed = True
+                    except ValueError:
+                        pass
+            if changed:
+                update_config(prices=pr_)
+            self.note(f"단가(USD/1M): input={pr_['input']} cache_hit={pr_.get('cache_hit')} output={pr_['output']}"
+                      + ("" if changed else "  (변경: /cost price in=.. out=.. cache=..)"))
+            return
+        u = load_usage()
+        since = u.get("since") or "-"
+        head = "API 사용액" if self.lang == "ko" else "API usage"
+        self.note(f"{head}: {c('$' + format(u.get('cost', 0.0), '.4f'), 'grn')}  "
+                  f"(in {u.get('input', 0):,} · cache {u.get('cache_hit', 0):,} · out {u.get('output', 0):,} tok · "
+                  f"{u.get('calls', 0)} calls · since {since})")
+        self.note("초기화: /cost reset · 단가수정: /cost price in=.. out=.. cache=.."
+                  if self.lang == "ko" else "reset: /cost reset · set price: /cost price in=.. out=.. cache=..")
 
     def _tool_arg(self, name, args):
         if name == "run_command":
@@ -1164,12 +1531,26 @@ class ShareCLI:
             return _trunc(f"{args.get('id', '')} [{args.get('status', '')}] {args.get('target', '')}", 80)
         if name == "graph_view":
             return args.get("which", "both")
+        if name == "plan":
+            return _trunc(f"{args.get('goal') or ''} {args.get('id', '')} {args.get('title', '')}".strip(), 80)
+        if name == "analyze":
+            return _trunc(args.get("assessment", ""), 80)
+        if name == "checkpoint":
+            return _trunc(args.get("question", ""), 80)
         return _trunc(str(args), 80)
 
     def _run_tool(self, name, args):
         print()
         print(ac("⏺ ") + bd(name) + dm("(") + _vis(self._tool_arg(name, args)) + dm(")"))
-        # 이중 그래프 도구는 내부 상태(메모리)만 바꾸므로 승인 없이 실행
+        # checkpoint: 자율 작전을 멈추고 오퍼레이터에게 결정을 넘김
+        if name == "checkpoint":
+            q = (args or {}).get("question", "")
+            act = (args or {}).get("action", "")
+            self._checkpoint = {"question": q, "action": act}
+            self.abort = True
+            print("  " + dm("⎿  ") + c("⏸ checkpoint: ", "yel") + _vis(q) + (dm("  → " + _vis(act)) if act else ""))
+            return f"Checkpoint raised to the operator: {q}" + (f" (proposed: {act})" if act else "")
+        # 이중 그래프·작전 도구는 내부 상태(메모리)만 바꾸므로 승인 없이 실행
         if name in GRAPH_TOOLS:
             result = self.graph.handle(name, args)
             print("  " + dm("⎿  ") + dm(_vis(_trunc(str(result).splitlines()[0] if result else ""))))
@@ -1333,6 +1714,10 @@ class ShareCLI:
         elif cmd == "save":
             self._save_session()
             self.note(f"session saved → {SESSION_PATH}")
+        elif cmd in ("engage", "attack", "auto-attack"):
+            self._engage(arg)
+        elif cmd == "cost":
+            self._cost_cmd(arg)
         elif cmd in ("stop", "s"):
             self.note("No task is running. (type /stop while one runs to stop it)"
                       if self.lang == "en" else "지금은 실행 중인 작업이 없어. (작업 중에 /stop)")
@@ -1435,7 +1820,8 @@ class ShareCLI:
         keyok = bool(cfg.get("deepseek_key"))
         onoff = lambda b: ac("on") if b else dm("off")
         status = (f"{dm('auto')} {onoff(self.auto)}   {dm('web')} {onoff(self.web)}   "
-                  f"{dm('comp')} {onoff(self.comp)}   {dm('lang')} {self.lang}")
+                  f"{dm('comp')} {onoff(self.comp)}   {dm('lang')} {self.lang}   "
+                  f"{dm('spent')} {ac(self._cost_str())}")
         lw = 30
         left = [
             bd("Cho Coder — Share"),
@@ -1448,8 +1834,8 @@ class ShareCLI:
             ac("Tips", bold=True),
             "Type a request and press Enter",
             dm("/key <KEY>") + "   set your key",
-            dm("/stop") + "        stop while working",
-            dm("/help") + "        all commands",
+            dm("/engage") + "       autonomous attack run",
+            dm("/cost") + "         API spend so far",
             "",
             ac("Status", bold=True),
             status,
@@ -1528,14 +1914,19 @@ class ShareCLI:
         spin = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
         def toolbar():
-            if self.busy:
-                fr = spin[int(_time.time() / 0.1) % len(spin)]
-                el = _time.time() - self._work_t0
-                q = f" · {len(self.queued)} queued" if self.queued else ""
-                return HTML(f" <b>{fr}</b> working ({el:.0f}s){q}  —  type a message to queue · /stop to interrupt ")
-            on = lambda b: "on" if b else "off"
-            return HTML(f" auto {on(self.auto)} · web {on(self.web)} · comp {on(self.comp)} · {self.lang}"
-                        f"  —  /help · /stop · /exit ")
+            try:
+                cost = self._cost_str()
+                if self.busy:
+                    fr = spin[int(_time.time() / 0.1) % len(spin)]
+                    el = _time.time() - self._work_t0
+                    q = f" · {len(self.queued)} queued" if self.queued else ""
+                    eng = " · engage" if self.engage_on else ""
+                    return HTML(f" <b>{fr}</b> working ({el:.0f}s){eng}{q} · {cost}  —  type a message to queue · /stop ")
+                on = lambda b: "on" if b else "off"
+                return HTML(f" auto {on(self.auto)} · web {on(self.web)} · comp {on(self.comp)} · {self.lang} · {cost}"
+                            f"  —  /help · /engage · /cost · /exit ")
+            except Exception:
+                return " working… " if self.busy else " /help · /stop · /exit "
 
         style = Style.from_dict({"prompt": "#58a6ff bold", "bottom-toolbar": "#58a6ff bg:#0d1117"})
         try:
@@ -1615,6 +2006,7 @@ def main():
     ap.add_argument("--auto", action="store_true", help="(default) auto-run tools without asking")
     ap.add_argument("--resume", action="store_true", help="restore the last conversation + dual-graph")
     ap.add_argument("--plain", action="store_true", help="simple REPL, no pinned input box (for terminals that garble it)")
+    ap.add_argument("--engage", metavar="OBJECTIVE", help="run an autonomous engagement toward this objective, then exit")
     ap.add_argument("--lang", choices=["en", "ko"], help="override language")
     args = ap.parse_args()
     cli = ShareCLI(auto=not args.safe)
@@ -1628,7 +2020,10 @@ def main():
         cli.lang = args.lang
         if not args.resume:
             cli.reset()
-    if args.once:
+    if args.engage:
+        cli._engage_core(args.engage)
+        cli._save_session()
+    elif args.once:
         cli.run_turn(args.once)
         cli._save_session()
     else:

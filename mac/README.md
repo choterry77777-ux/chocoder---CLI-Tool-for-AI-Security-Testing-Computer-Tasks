@@ -76,6 +76,8 @@ Default is **`deepseek-flash`** — DeepSeek **V4.1 Flash** (newest, fast). Reco
 /lang [en|ko]         interface & reply language
 /calc <expression>    calculator  (e.g. /calc (3+4)*2**3)
 /graph [clear|save|load]   show the dual-graph (asset + exploration map)
+/engage <objective>   autonomous engagement: plan -> act -> analyze across rounds
+/cost [reset|price ...] API spend so far (USD); set price per 1M tokens
 /resume               reload the last saved conversation + graph
 /save                 save the conversation now (auto-saved each turn)
 /sh <cmd>  or  !<cmd>  run a shell command directly
