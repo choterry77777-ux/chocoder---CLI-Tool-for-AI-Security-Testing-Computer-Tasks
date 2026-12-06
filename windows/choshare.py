@@ -1278,8 +1278,8 @@ class ShareCLI:
         self._checkpoint = None
         self.show_plan = True      # 사이드 패널 토글
         self.show_graph = True
-        # 풀스크린 TUI(오른쪽 고정 사이드바) — CPR 되는 터미널에서만, 아니면 폴백
-        self.use_tui = bool(cfg.get("default_tui", True))
+        # 풀스크린 TUI(오른쪽 고정 사이드바) — 기본 꺼짐(원래 입력창 방식). /tui on 으로만 켬.
+        self.use_tui = bool(cfg.get("default_tui", False))
         self._tui_lines = []
         self._tui_part = ""
         self.reset()
@@ -1517,7 +1517,6 @@ class ShareCLI:
             rounds += 1
             print(ac(f"\n◆ 작전 라운드 {rounds}/{cap}" if self.lang == "ko" else f"\n◆ engagement round {rounds}/{cap}"))
             self._turn_once(msg)
-            self._panel()   # 라운드마다 계획·그래프·상태 요약(좁으면 한 줄)
             if self._checkpoint:
                 cp = self._checkpoint
                 self.abort = False
