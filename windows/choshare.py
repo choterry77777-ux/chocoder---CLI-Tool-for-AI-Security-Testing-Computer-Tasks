@@ -1190,7 +1190,6 @@ STR = {
   /graph [on|off|clear|save|load]  dual-graph; on/off toggles its panel
   /plan [on|off]        plan checklist panel (on/off toggles it)
   /status               show the plan + graph + status panel now
-  /tui [on|off]         fullscreen mode with a pinned right-side status sidebar
   /engage <objective>   autonomous engagement: plan→act→analyze across rounds (ARTEX-style)
   /cost [reset|price …] API spend so far (USD) · set price per 1M tokens
   /resume               reload the last saved conversation + graph
@@ -1230,7 +1229,6 @@ STR = {
   /graph [on|off|clear|save|load]  이중 그래프 · on/off 로 그래프 패널 끄고 켜기
   /plan [on|off]        계획 체크리스트 패널 · on/off 로 끄고 켜기
   /status               계획+그래프+상태 패널 지금 보기
-  /tui [on|off]         풀스크린 모드(오른쪽에 상태 사이드바 고정)
   /engage <목표>        자율 작전: 계획→실행→분석 을 여러 라운드 자동 수행(ARTEX식)
   /cost [reset|price …] 지금까지 API 사용액($) · 1M토큰 단가 설정
   /resume               마지막 저장 대화+그래프 불러오기
@@ -1807,18 +1805,6 @@ class ShareCLI:
             self._cost_cmd(arg)
         elif cmd in ("status", "panel", "st"):
             self._panel(force=True)
-        elif cmd == "tui":
-            a = arg.strip().lower()
-            if a in ("on", "off"):
-                self.use_tui = (a == "on")
-                update_config(default_tui=self.use_tui)
-                self.note((("풀스크린(오른쪽 고정 사이드바) " + ("켬" if self.use_tui else "끔")
-                            + " — 다음 실행부터. CPR 안 되는 터미널에선 자동 폴백."))
-                          if self.lang == "ko" else
-                          ("fullscreen sidebar " + ("on" if self.use_tui else "off")
-                           + " — next launch; auto-fallback on terminals without CPR."))
-            else:
-                self.note(f"tui = {'on' if self.use_tui else 'off'}  (/tui on|off)")
         elif cmd == "plan":
             a = arg.strip().lower()
             if a in ("on", "off"):
@@ -2100,7 +2086,7 @@ class ShareCLI:
         sw = max(34, min(50, term_width() // 3))
         self._tui_lines = [
             ac("Cho Coder — Share", bold=True) + dm("  ·  풀스크린(오른쪽 상태 고정)"),
-            dm("요청 입력+Enter · /help · /engage <목표> · /cost · /tui off · /exit"),
+            dm("요청 입력+Enter · /help · /engage <목표> · /cost · /exit"),
             "",
         ]
         if not load_config().get("deepseek_key"):
