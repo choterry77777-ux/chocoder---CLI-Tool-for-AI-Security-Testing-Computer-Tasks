@@ -76,6 +76,7 @@ Default is **`deepseek-flash`** — DeepSeek **V4.1 Flash** (newest, fast). Reco
 /engage <objective>   autonomous engagement: plan -> act -> analyze across rounds
 /plan [on|off]        plan checklist side panel (on/off toggles it)
 /status               show the plan + graph + status panel now
+/tui [on|off]         fullscreen mode with a pinned right-side status sidebar
 /cost [reset|price ...] API spend so far (USD); set price per 1M tokens
 /resume               reload the last saved conversation + graph
 /save                 save the conversation now (auto-saved each turn)

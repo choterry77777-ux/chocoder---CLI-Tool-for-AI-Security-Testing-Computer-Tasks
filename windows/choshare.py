@@ -1190,6 +1190,7 @@ STR = {
   /graph [on|off|clear|save|load]  dual-graph; on/off toggles its panel
   /plan [on|off]        plan checklist panel (on/off toggles it)
   /status               show the plan + graph + status panel now
+  /tui [on|off]         fullscreen mode with a pinned right-side status sidebar
   /engage <objective>   autonomous engagement: plan→act→analyze across rounds (ARTEX-style)
   /cost [reset|price …] API spend so far (USD) · set price per 1M tokens
   /resume               reload the last saved conversation + graph
@@ -1229,6 +1230,7 @@ STR = {
   /graph [on|off|clear|save|load]  이중 그래프 · on/off 로 그래프 패널 끄고 켜기
   /plan [on|off]        계획 체크리스트 패널 · on/off 로 끄고 켜기
   /status               계획+그래프+상태 패널 지금 보기
+  /tui [on|off]         풀스크린 모드(오른쪽에 상태 사이드바 고정)
   /engage <목표>        자율 작전: 계획→실행→분석 을 여러 라운드 자동 수행(ARTEX식)
   /cost [reset|price …] 지금까지 API 사용액($) · 1M토큰 단가 설정
   /resume               마지막 저장 대화+그래프 불러오기
@@ -1276,6 +1278,10 @@ class ShareCLI:
         self._checkpoint = None
         self.show_plan = True      # 사이드 패널 토글
         self.show_graph = True
+        # 풀스크린 TUI(오른쪽 고정 사이드바) — CPR 되는 터미널에서만, 아니면 폴백
+        self.use_tui = bool(cfg.get("default_tui", True))
+        self._tui_lines = []
+        self._tui_part = ""
         self.reset()
 
     def t(self, k):
@@ -1802,6 +1808,18 @@ class ShareCLI:
             self._cost_cmd(arg)
         elif cmd in ("status", "panel", "st"):
             self._panel(force=True)
+        elif cmd == "tui":
+            a = arg.strip().lower()
+            if a in ("on", "off"):
+                self.use_tui = (a == "on")
+                update_config(default_tui=self.use_tui)
+                self.note((("풀스크린(오른쪽 고정 사이드바) " + ("켬" if self.use_tui else "끔")
+                            + " — 다음 실행부터. CPR 안 되는 터미널에선 자동 폴백."))
+                          if self.lang == "ko" else
+                          ("fullscreen sidebar " + ("on" if self.use_tui else "off")
+                           + " — next launch; auto-fallback on terminals without CPR."))
+            else:
+                self.note(f"tui = {'on' if self.use_tui else 'off'}  (/tui on|off)")
         elif cmd == "plan":
             a = arg.strip().lower()
             if a in ("on", "off"):
@@ -1960,16 +1978,207 @@ class ShareCLI:
         print(dm("─" * min(term_width() - 1, 80)))
 
     def start(self):
-        """바닥 고정 입력창은 CPR 지원 터미널에서만 (아니면 겹침) — 안 되면 단순 REPL."""
+        """오른쪽 고정 사이드바(풀스크린 TUI)는 CPR 되는 터미널에서만.
+        CPR 안 되는 곳(Claude Code 터미널 패널 등)에선 진입 안 하고 폴백 → 안 깨짐.
+        TUI 가 실패해도 예외를 잡아 일반 모드로 자동 전환."""
         want_pt = _HAS_PT and self.auto and IS_TTY and sys.stdin.isatty() and not self.force_plain
         if want_pt and _supports_cpr():
+            if self.use_tui:
+                try:
+                    self.repl_tui()
+                    return
+                except Exception as e:
+                    try:
+                        print(_vis(("(TUI 모드 실패 → 일반 모드로 전환: " if self.lang == "ko"
+                                    else "(TUI mode failed → falling back: ") + str(e)[:120] + ")"))
+                    except Exception:
+                        pass
             self.repl_pt()
         else:
             if want_pt:
-                self.note("이 터미널은 바닥 고정 입력창(CPR)을 지원 안 해 — 단순 모드로 켬. (Terminal.app·iTerm 권장)"
+                self.note("이 터미널은 CPR 미지원 — 오른쪽 고정 사이드바 대신 단순 모드로 켬. (Terminal.app·iTerm 권장)"
                           if self.lang == "ko" else
-                          "this terminal lacks CPR for the pinned input box — using simple mode. (Terminal.app/iTerm recommended)")
+                          "this terminal lacks CPR — using simple mode instead of the pinned sidebar. (Terminal.app/iTerm recommended)")
             self.repl()
+
+    # ---------- 풀스크린 TUI: 왼쪽 대화 스크롤 + 오른쪽 고정 상태 사이드바 + 아래 입력 ----------
+    def _sidebar_lines(self, width):
+        g = self.graph
+        onoff = lambda b: "on" if b else "off"
+        out = [bd("상태 (Status)"),
+               dm(f"auto {onoff(self.auto)}  web {onoff(self.web)}"),
+               dm(f"comp {onoff(self.comp)}  ·  {self.lang}"),
+               dm("spent ") + ac(self._cost_str()) + (c("  ·engage", "yel") if self.engage_on else ""),
+               ""]
+        out.append(bd("계획 (Plan)"))
+        if not self.show_plan:
+            out.append(dm("(꺼짐 /plan on)"))
+        elif not (g.goal or g.tasks):
+            out.append(dm("없음"))
+        else:
+            if g.goal:
+                out.append(ac("◎ ") + _vis(g.goal))
+            for tid in g._torder:
+                n = g.tasks[tid]
+                st = n.get("status", "")
+                mark = _TASK_MARK.get(st, "·")
+                col = {"done": "grn", "doing": "yel", "blocked": "red"}.get(st, "dim")
+                out.append(c(f"{mark} ", col) + _vis(n.get("title", tid)))
+            nx = g.next_task()
+            if nx:
+                out.append(ac("▶ ") + _vis(nx[1].get("title", nx[0])))
+        out.append("")
+        out.append(bd("그래프 (Graph)"))
+        if not self.show_graph:
+            out.append(dm("(꺼짐 /graph on)"))
+        elif not (g.assets or g.explore):
+            out.append(dm("없음"))
+        else:
+            gt = (g.render("asset") or "") + "\n" + (g.render("explore") or "")
+            for ln in _vis(gt).splitlines():
+                out.append(ln)
+        return [_cell(x, width) for x in out]
+
+    def _tui_emit(self, s):
+        try:
+            self._tui_part += s
+            while "\n" in self._tui_part:
+                line, self._tui_part = self._tui_part.split("\n", 1)
+                self._tui_lines.append(line)
+                if len(self._tui_lines) > 6000:
+                    del self._tui_lines[:2000]
+        except Exception:
+            pass
+
+    def _tui_submit(self, text):
+        from prompt_toolkit.application.current import get_app
+        text = (text or "").strip()
+        if not text:
+            return
+        self._tui_lines.append(ac("❯ ") + _vis(text))
+        if self.busy:
+            if text.lower() in ("/stop", "stop", "/s"):
+                self.abort = True
+                self.queued.clear()
+                print(ac("⏹ stopping…"))
+            elif text.startswith("/"):
+                print(dm("  (작업 중엔 /stop 만)" if self.lang == "ko" else "  (only /stop while running)"))
+            else:
+                self.queued.append(text)
+                print(dm("  ⌾ queued: " + _vis(_trunc(text, 56))))
+            return
+        if text in ("/exit", "/quit", "/q"):
+            get_app().exit()
+            return
+        if text.startswith("!"):
+            print(_vis(str(exec_tool("run_command", {"command": text[1:]}, web_allowed=self.web))))
+            return
+        if text.startswith("/"):
+            try:
+                keep = self.handle_command(text)
+            except Exception as e:
+                print(_vis(f"[command error: {e}]"))
+                keep = True
+            if keep is False:
+                get_app().exit()
+            return
+        self._launch_work(text)
+
+    def repl_tui(self, _test_input=None, _test_output=None):
+        from prompt_toolkit.application import Application
+        from prompt_toolkit.layout import Layout
+        from prompt_toolkit.layout.containers import HSplit, VSplit, Window
+        from prompt_toolkit.layout.controls import FormattedTextControl
+        from prompt_toolkit.layout.dimension import D
+        from prompt_toolkit.widgets import TextArea
+        from prompt_toolkit.formatted_text import ANSI
+        from prompt_toolkit.key_binding import KeyBindings
+        from prompt_toolkit.data_structures import Point
+        from prompt_toolkit.styles import Style
+        from prompt_toolkit.output.defaults import create_output
+
+        self._pt = True
+        sw = max(34, min(50, term_width() // 3))
+        self._tui_lines = [
+            ac("Cho Coder — Share", bold=True) + dm("  ·  풀스크린(오른쪽 상태 고정)"),
+            dm("요청 입력+Enter · /help · /engage <목표> · /cost · /tui off · /exit"),
+            "",
+        ]
+        if not load_config().get("deepseek_key"):
+            self._tui_lines.append(c("  · " + self.t("noKey"), "yel"))
+
+        def left_text():
+            return ANSI("\n".join(self._tui_lines[-4000:]))
+
+        def left_cursor():
+            return Point(x=0, y=max(0, len(self._tui_lines[-4000:]) - 1))
+
+        left = Window(FormattedTextControl(left_text, get_cursor_position=left_cursor, focusable=False),
+                      wrap_lines=True)
+
+        def right_text():
+            try:
+                return ANSI("\n".join(self._sidebar_lines(sw - 1)))
+            except Exception:
+                return ANSI("")
+
+        right = Window(FormattedTextControl(right_text, focusable=False),
+                       width=D.exact(sw), wrap_lines=False, style="class:sidebar")
+
+        def status_text():
+            if self.busy:
+                el = _time.time() - self._work_t0
+                q = f" · {len(self.queued)} queued" if self.queued else ""
+                eng = " · engage" if self.engage_on else ""
+                return ANSI(c(f" working ({el:.0f}s){eng}{q} · {self._cost_str()}  —  메시지=큐 · /stop", "dim"))
+            return ANSI(c(f" auto {'on' if self.auto else 'off'} · {self.lang} · {self._cost_str()}  —  /help · /engage · /cost · /exit", "dim"))
+
+        statusbar = Window(FormattedTextControl(status_text, focusable=False), height=D.exact(1), style="class:statusbar")
+
+        def accept(buff):
+            self._tui_submit(buff.text)
+            return False
+
+        input_area = TextArea(height=1, multiline=False, wrap_lines=False, prompt="❯ ", accept_handler=accept)
+
+        kb = KeyBindings()
+
+        @kb.add("c-c")
+        def _(event):
+            if self.busy:
+                self.abort = True
+                self.queued.clear()
+                self._tui_lines.append(ac("⏹ stopping…"))
+
+        @kb.add("c-d")
+        def _(event):
+            if not input_area.text:
+                event.app.exit()
+
+        body = VSplit([left, Window(width=D.exact(1), char="│", style="class:sep"), right])
+        root = HSplit([body, statusbar, Window(height=D.exact(1), char="─", style="class:sep"), input_area])
+        style = Style.from_dict({"sidebar": "bg:#0d1117", "sep": "#30363d", "statusbar": "bg:#0d1117"})
+        out = _test_output or create_output()
+        app = Application(layout=Layout(root, focused_element=input_area),
+                          key_bindings=kb, full_screen=True, mouse_support=False,
+                          refresh_interval=0.3, style=style, output=out, input=_test_input)
+        real_stdout = sys.stdout
+
+        class _Proxy:
+            def write(_s, s):
+                self._tui_emit(s)
+
+            def flush(_s):
+                pass
+
+            def isatty(_s):
+                return False
+        sys.stdout = _Proxy()
+        try:
+            app.run()
+        finally:
+            sys.stdout = real_stdout
+            print(self.t("bye"))
 
     # ---------- 한 턴(스레드 실행) ----------
     def _do_turn(self, text):
